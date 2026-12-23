@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>House walkthrough</title>
+<meta name="claude:search" content="A 3D model of a two-storey house that opens in the browser. Orbit around it or walk through the porch, living room and stairs in first person, and switch between golden-hour daylight and a warm night.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark;--bg:#2a2018;--ink:#fff6e6;--panel:rgba(42,32,24,.86);--on:#e8cd96}
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:0}
+#bar{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);display:flex;flex-wrap:wrap;justify-content:center;gap:8px;width:max-content;max-width:calc(100% - 20px)}
+.group{display:flex;background:var(--panel);border-radius:12px;padding:4px}
+button,select{font:inherit;color:inherit;background:none;border:0;border-radius:9px;min-height:44px;padding:0 15px;cursor:pointer}
+button[aria-pressed=true]{background:var(--on);color:#2a2018}select option{background:#2a2018}
+:is(button,select,canvas):focus-visible{outline:2px solid var(--on);outline-offset:-2px}
+#help{position:fixed;left:14px;top:14px;max-width:min(320px,calc(100% - 28px));background:var(--panel);border-radius:12px;padding:9px 13px;font-size:14px;margin:0}
+#stick{position:fixed;left:22px;bottom:130px;width:116px;height:116px;border-radius:50%;background:var(--panel);touch-action:none;display:none}
+#stick i{position:absolute;left:33px;top:33px;width:50px;height:50px;border-radius:50%;background:var(--on)}
+#load{position:fixed;inset:0;display:grid;place-content:center;gap:12px;text-align:center;background:var(--bg);padding:20px}#load progress{width:240px;accent-color:var(--on)}
+</style></head><body>
+<canvas id="view" tabindex="0" aria-label="3D view of the house"></canvas>
+<p id="help" hidden></p><div id="stick" aria-hidden="true"><i></i></div>
+<div id="bar" hidden>
+ <div class="group" role="group" aria-label="Movement"><button id="orbit" aria-pressed="true">Orbit</button><button id="walk" aria-pressed="false">Walk</button></div>
+ <div class="group" role="group" aria-label="Lighting"><button id="day" aria-pressed="true">Day</button><button id="night" aria-pressed="false">Night</button></div>
+ <div class="group"><select id="photo" aria-label="Go to a photo view"><option value="">Photo views</option></select></div>
+</div>
+<div id="load"><b id="msg">Loading the house</b><progress id="prog" max="1" value="0"></progress></div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { Octree } from 'three/addons/math/Octree.js';
+import { Capsule } from 'three/addons/math/Capsule.js';
+const $ = id => document.getElementById(id), V = (x, y, z) => new THREE.Vector3(x, y, z), fromBlender = p => V(p[0], p[2], -p[1]);
+const fail = e => { console.error(e); $('load').hidden = false; $('load').style.display = ''; $('msg').textContent = 'The house could not load. Check the connection and reload the page.'; $('prog').hidden = true; };
+// The light maps already hold all diffuse light, so environment maps may only add reflections.
+THREE.ShaderChunk.lights_fragment_maps = THREE.ShaderChunk.lights_fragment_maps.replace('iblIrradiance += getIBLIrradiance( geometryNormal );', '');
+
+const renderer = new THREE.WebGLRenderer({ canvas: $('view'), antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.toneMapping = THREE.AgXToneMapping;
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, .05, 200), orbit = new OrbitControls(camera, renderer.domElement);
+orbit.enableDamping = true; orbit.minDistance = 3; orbit.maxDistance = 32; orbit.maxPolarAngle = 1.5; orbit.enablePan = false;
+const HOME = V(2.4, 1.8, -1.2), SPAWN = V(2, .1, 4.6), R = .22, EYE = 1.5, BOX = new THREE.Box3(V(-13, -1, -12), V(17, 9, 13));
+let mode = 'day', walking = false, info, frozen = false;
+const mats = [], doors = [], world = new Octree(), body = new Capsule(V(0, R, 0), V(0, EYE, 0), R), vel = V(0, 0, 0), look = { yaw: 0, pitch: 0 }, keys = new Set(), stick = { x: 0, y: 0 }; let ground = false;
+const maps = {}, sky = {}, env = { int: {}, ext: {} }, pmrem = new THREE.PMREMGenerator(renderer);
+
+async function load() {
+  info = await (await fetch('scene.json')).json();
+  const tl = new THREE.TextureLoader(), tex = async (url, set) => Object.assign(await tl.loadAsync(url), { colorSpace: THREE.SRGBColorSpace }, set);
+  await Promise.all(Object.keys(info.lightmaps).map(async k => { maps[k] = await tex(`light_${k}.webp`, { flipY: false, channel: 1 }); }).concat(['day', 'night'].map(async m => { sky[m] = await tex(`sky_${m}.webp`, { mapping: THREE.EquirectangularReflectionMapping }); })));
+  const gl = new GLTFLoader().setDRACOLoader(new DRACOLoader().setDecoderPath('draco/').setDecoderConfig({ type: 'js' }));
+  const gltf = await gl.loadAsync('house.glb', e => { $('prog').value = Math.min(.95, e.loaded / (e.total || 2.5e6)); });
+  const house = gltf.scene, solid = new THREE.Group(), hide = []; house.updateMatrixWorld(true);
+  house.traverse(o => {
+    const u = o.userData;
+    if (u.door) doors.push({ o, kind: u.door, open: u.open, mid: fromBlender(u.mid), rest: o.position.clone(), rot: o.rotation.y, k: 0 });
+    if (!o.isMesh) return;
+    const tag = u.solid || u.col || o.parent.userData.solid || o.parent.userData.col;
+    if (tag) { const c = new THREE.Mesh(o.geometry); c.applyMatrix4(o.matrixWorld); solid.add(c); }
+    if (u.col || o.parent.userData.col) { hide.push(o); return; }
+    if (!mats.includes(o.material)) { mats.push(o.material); if (o.material.map) o.material.map.anisotropy = 8; if (o.material.normalMap) o.material.normalMap.anisotropy = 8; }
+  });
+  hide.forEach(o => o.removeFromParent()); world.fromGraphNode(solid); scene.add(house);
+  for (const m of ['night', 'day']) {       // outside things mirror the sky, inside things mirror the living room
+    setLight(m); env.ext[m] = pmrem.fromEquirectangular(sky[m]).texture; env.int[m] = pmrem.fromScene(scene, 0, .05, 60, { position: V(2.4, 1.3, -3) }).texture;
+  }
+  setLight('day');
+  for (const n of Object.keys(info.cameras)) $('photo').add(new Option(n.slice(2).replaceAll('_', ' ').replace('tv', 'TV').replace(/^./, c => c.toUpperCase()), n));
+}
+function setLight(m) {
+  mode = m; scene.background = sky[m]; renderer.toneMappingExposure = info.exposure[m]; $('day').ariaPressed = m === 'day'; $('night').ariaPressed = m === 'night';
+  for (const x of mats) {
+    const [base, zone] = x.name.split('__');
+    if (base === 'lamp') { x.emissiveIntensity = m === 'night' ? 6 : .9; continue; }
+    x.envMap = env[zone === 'int' ? 'int' : 'ext'][m] || null; x.envMapIntensity = zone === 'int' || base === 'glass' ? 1 : .35;
+    if (base === 'glass') x.depthWrite = false;
+    else { x.lightMap = maps[`${zone}_${m}`]; x.lightMapIntensity = info.lightmaps[`${zone}_${m}`] * Math.PI; }
+    x.needsUpdate = true;
+  }
+}
+const touch = matchMedia('(pointer: coarse)').matches;
+function setWalk(on, pos, yaw = 0, pitch = 0, fov = 68) {
+  walking = on; orbit.enabled = !on; $('orbit').ariaPressed = !on; $('walk').ariaPressed = on; $('stick').style.display = on && touch ? 'block' : 'none';
+  camera.fov = on ? fov : 46; camera.updateProjectionMatrix(); $('help').hidden = false;
+  $('help').textContent = on ? (touch ? 'Left circle walks. Drag anywhere else to look. Doors open as you come close.' : 'W A S D or arrow keys walk, Shift is faster, drag to look. Doors open as you come close.') : (touch ? 'Drag to turn, pinch to zoom.' : 'Drag to turn, scroll to zoom.');
+  if (on) { place(pos || SPAWN); look.yaw = yaw; look.pitch = pitch; $('view').focus(); } else { orbit.target.copy(HOME); camera.position.set(-6.5, 8, 17); if (camera.aspect < 1) camera.position.sub(HOME).multiplyScalar(1.45).add(HOME); orbit.update(); }
+}
+function place(p) { body.start.set(p.x, p.y + R, p.z); body.end.set(p.x, p.y + EYE, p.z); vel.set(0, 0, 0); }
+function photo(n) {
+  const c = info.cameras[n], p = fromBlender(c.pos); setWalk(true, V(p.x, .02, p.z), -THREE.MathUtils.degToRad(c.yaw), THREE.MathUtils.degToRad(c.pitch));
+  camera.position.copy(p); camera.fov = 2 * THREE.MathUtils.radToDeg(Math.atan(Math.tan(THREE.MathUtils.degToRad(info.hfov / 2)) / Math.max(camera.aspect, 1))); camera.fov = Math.min(camera.fov, 75); camera.updateProjectionMatrix(); aim(); frozen = true;   // stays exactly on the photo spot until you move
+}
+function aim() { camera.rotation.set(look.pitch, look.yaw, 0, 'YXZ'); }
+function step(dt) {
+  const f = (keys.has('KeyW') || keys.has('ArrowUp')) - (keys.has('KeyS') || keys.has('ArrowDown')) - stick.y, s = (keys.has('KeyD') || keys.has('ArrowRight')) - (keys.has('KeyA') || keys.has('ArrowLeft')) + stick.x;
+  if (frozen) { if (!f && !s) return aim(); frozen = false; camera.fov = 68; camera.updateProjectionMatrix(); }
+  const speed = keys.has('ShiftLeft') || keys.has('ShiftRight') ? 3.6 : 1.9, len = Math.max(1, Math.hypot(f, s)), sin = Math.sin(look.yaw), cos = Math.cos(look.yaw), k = 1 - Math.exp(-12 * dt);
+  vel.x += ((-sin * f + cos * s) / len * speed - vel.x) * k; vel.z += ((-cos * f - sin * s) / len * speed - vel.z) * k; vel.y = ground ? Math.max(vel.y, -.5) - 9.8 * dt : vel.y - 9.8 * dt;
+  body.translate(vel.clone().multiplyScalar(dt)); const hit = world.capsuleIntersect(body); ground = false;
+  if (hit) { ground = hit.normal.y > .5; if (ground) vel.y = Math.min(vel.y, 0) * .2; else vel.addScaledVector(hit.normal, -hit.normal.dot(vel)); if (hit.depth > 1e-9) body.translate(hit.normal.multiplyScalar(hit.depth)); }
+  if (!BOX.containsPoint(body.end)) place(SPAWN);          // safety: never fall out of the world
+  camera.position.copy(body.end); aim();
+}
+function moveDoors(dt, who) {
+  for (const d of doors) {
+    const near = who && Math.hypot(who.x - d.mid.x, who.z - d.mid.z) < 1.7 && Math.abs(who.y - EYE - d.mid.y + 1) < 1.5; d.k += ((near ? 1 : 0) - d.k) * (1 - Math.exp(-5 * dt));
+    if (d.kind === 'swing') d.o.rotation.y = d.rot + d.open * d.k; else if (d.kind === 'slide_x') d.o.position.x = d.rest.x + d.open * d.k; else d.o.position.z = d.rest.z - d.open * d.k;
+  }
+}
+function tick(dt) { if (walking) for (let i = 0; i < 4; i++) step(dt / 4); else orbit.update(); moveDoors(dt, walking && !frozen ? body.end : null); }
+const size = () => { renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }; addEventListener('resize', size); size();
+addEventListener('keydown', e => { if (walking && e.target.tagName !== 'SELECT') { keys.add(e.code); if (e.code.startsWith('Arrow')) e.preventDefault(); } }); addEventListener('keyup', e => keys.delete(e.code)); addEventListener('blur', () => keys.clear());
+let drag = null; const cv = $('view');
+cv.addEventListener('pointerdown', e => { if (walking && !drag) { drag = { id: e.pointerId, x: e.clientX, y: e.clientY }; cv.setPointerCapture(e.pointerId); } });
+cv.addEventListener('pointermove', e => { if (drag?.id !== e.pointerId || !walking) return; const g = touch ? .0052 : .0032; look.yaw += (e.clientX - drag.x) * g; look.pitch = THREE.MathUtils.clamp(look.pitch + (e.clientY - drag.y) * g, -1.35, 1.35); drag.x = e.clientX; drag.y = e.clientY; });
+for (const t of ['pointerup', 'pointercancel']) cv.addEventListener(t, e => { if (drag?.id === e.pointerId) drag = null; });
+const st = $('stick'), knob = st.firstElementChild, push = e => { const b = st.getBoundingClientRect(); let x = (e.clientX - b.left - 58) / 45, y = (e.clientY - b.top - 58) / 45; const l = Math.max(1, Math.hypot(x, y)); stick.x = x / l; stick.y = y / l; knob.style.transform = `translate(${stick.x * 33}px,${stick.y * 33}px)`; };
+st.addEventListener('pointerdown', e => { st.setPointerCapture(e.pointerId); push(e); }); st.addEventListener('pointermove', e => { if (st.hasPointerCapture(e.pointerId)) push(e); });
+for (const t of ['pointerup', 'pointercancel']) st.addEventListener(t, () => { stick.x = stick.y = 0; knob.style.transform = ''; });
+$('orbit').onclick = () => { frozen = false; setWalk(false); }; $('walk').onclick = () => { frozen = false; setWalk(true); }; $('day').onclick = () => setLight('day'); $('night').onclick = () => setLight('night');
+$('photo').onchange = e => { if (e.target.value) photo(e.target.value); e.target.value = ''; e.target.blur(); };
+load().then(() => {
+  $('load').style.display = 'none'; $('bar').hidden = false; setWalk(false); let t0 = performance.now();
+  if (location.hash === '#test') { window.T = { THREE, renderer, scene, camera, body, keys, look, tick, setLight, setWalk, photo, doors, place, world, draw: () => renderer.render(scene, camera), thaw: () => { frozen = false; } }; T.draw(); return; }   // self-check drives the clock
+  renderer.setAnimationLoop(t => { tick(Math.min((t - t0) / 1000, .05)); t0 = t; renderer.render(scene, camera); });
+}, fail);
+</script></body></html>
